@@ -6,19 +6,19 @@
 #define LWIP_SOCKET                 0
 #define LWIP_NETCONN                0
 
-// Keep static RAM footprint compact (~9 KB BSS) so BTstack + Opus audio
+// Keep static RAM footprint compact (~7 KB BSS) so BTstack + Opus audio
 // + .time_critical RAM code have plenty of headroom on RP2350.
 #define MEM_LIBC_MALLOC             0
 #define MEM_ALIGNMENT               4
-#define MEM_SIZE                    4800
+#define MEM_SIZE                    3600
 
 #define MEMP_NUM_TCP_SEG            16
 #define MEMP_NUM_ARP_QUEUE          4
 #define MEMP_NUM_UDP_PCB            4
-#define MEMP_NUM_TCP_PCB            6
-#define MEMP_NUM_TCP_PCB_LISTEN     1
+#define MEMP_NUM_TCP_PCB            4
+#define MEMP_NUM_TCP_PCB_LISTEN     0
 #define MEMP_NUM_PBUF               8
-#define PBUF_POOL_SIZE              8
+#define PBUF_POOL_SIZE              6
 #define TCP_MSL                     2000
 
 // Must cover DHCP (coarse/fine/T1/T2) + ARP + DNS + TCP + MQTT cyclic timers.
@@ -49,7 +49,7 @@
 #define LWIP_NETIF_HOSTNAME         1
 
 // lwIP MQTT client sizing
-#define MQTT_OUTPUT_RINGBUF_SIZE    1024
+#define MQTT_OUTPUT_RINGBUF_SIZE    768
 #define MQTT_VAR_HEADER_BUFFER_LEN  256
 #define MQTT_REQ_MAX_IN_FLIGHT      8
 
