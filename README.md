@@ -1,15 +1,14 @@
-# Pico2W DualSense 5 Bridge
+# Pico2W DualSense 5 Bridge (Remote WoL & WAN IP Fork)
 
-[中文](./README.CN.md)
+[中文](./README.CN.md) | [Remote WoL Guide](./docs/WOL_MQTT.md)
 
-> Turn a Raspberry Pi Pico2W (or other compatible board) into a wireless adapter for the DualSense (DS5) controller.
+> Turn a Raspberry Pi Pico2W (or other compatible board) into a wireless adapter for the DualSense (DS5) controller — extended with **WiFi + MQTT Remote Wake-on-LAN & WAN IP** middleware.
 
-***This repository only implements the core functionality of DS5Dongle — making a wireless controller appear as a wired
-connection. For additional features, please refer to [Community Fork](#Community-Fork)***
+***Fork of [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) adding remote PC wake/ping over WiFi + MQTT while preserving full wired-tier DualSense haptics, audio, and mic functionality.***
 
 ## Overview
 
-This project enables the Raspberry Pi Pico2W (or other compatible board, e.g. the Waveshare RP2350B-Plus-W) to function as a Bluetooth bridge for the DualSense controller, allowing wireless connectivity with enhanced haptics support.
+This project enables the Raspberry Pi Pico2W (or other compatible board, e.g. the Waveshare RP2350B-Plus-W) to function as a Bluetooth bridge for the DualSense controller, allowing wireless connectivity with enhanced haptics support, and also acts as a low-power **2.4 GHz WiFi + MQTT middleware** over standby USB to wake the host PC remotely and query its home WAN IP.
 
 ## Features
 
@@ -18,8 +17,31 @@ This project enables the Raspberry Pi Pico2W (or other compatible board, e.g. th
 - 🎧 Headset audio output — controller speaker and 3.5 mm jack
 - 🎤 Headset microphone input — the controller mic is exposed as a USB audio input device
 - 📡 Wireless Bluetooth bridging
+- 🌐 **Remote Wake-on-LAN over WiFi + MQTT** — stays connected on 2.4 GHz WiFi while powered by standby USB and sends LAN/WiFi UDP Magic Packets (global + subnet broadcast) plus USB Remote Wakeup
+- 🔐 **Passphrase-authenticated commands & privacy** — requires `wake:<pass>` / `ping:<pass>` (`wanip:<pass>` / `ip:<pass>`) with constant-time verification; unauthenticated messages are silently dropped and WiFi SSID, LAN IP, and target MACs are never published to MQTT
+- 🌍 **On-demand WAN IP lookup** — authenticated `ping:<pass>` / `wanip:<pass>` fetches the home public IPv4 via non-blocking HTTP (`api.ipify.org` with `checkip.amazonaws.com` fallback)
+- 📶 **WiFi + Bluetooth coexistence** — tuned interlaced BT page scan, deferred TinyUSB initialization (prevents Windows Code 43 during CYW43 boot), and compact lwIP pools preserving Opus audio heap headroom
 - 🔘 BOOTSEL-button controller management — pair, reboot, enter BOOTSEL for flashing, or forget all pairings without unplugging
 - ⚡ Runs at the stock 150 MHz clock — no overclock required
+
+## Remote Wake-on-LAN & WAN IP (MQTT)
+
+1. **Configure local secrets (gitignored):**
+   Copy [`src/wol_secrets.example.h`](./src/wol_secrets.example.h) to `src/wol_secrets.h` and fill in your **2.4 GHz** WiFi credentials, a random unguessable `WOL_MQTT_TOPIC_PREFIX`, `WOL_MQTT_CMD_PASS`, and your target PC MAC addresses (`WOL_TARGET_MAC_LAN` / `WOL_TARGET_MAC_WIFI`).
+2. **Build & flash:**
+   Build `ds5-bridge.uf2` (via `tools/build-windows.ps1` or CMake + Ninja) and drag it onto the `RP2350` BOOTSEL drive.
+3. **Control from mobile MQTT apps** *(e.g., IoT MQTT Panel on `broker.emqx.io:1883`, fallback `broker.hivemq.com:1883`, Retain OFF)*:
+   - **Wake PC:** publish `wake:<pass>` *(or `wake:<pass> AA:BB:CC:DD:EE:FF`)* to `<topic_prefix>/cmd`
+   - **Ping & get WAN IP:** publish `ping:<pass>` *(or `wanip:<pass>`)* to `<topic_prefix>/cmd` -> returns `{"event":"pong","wan_ip":"...","bt":0|1,"uptime_s":...}` on `<topic_prefix>/status`
+   - **Online status:** subscribe to `<topic_prefix>/online` (`online` / `offline` via MQTT LWT)
+4. **Control via Python CLI (zero dependencies):**
+   Copy [`tools/wol_secrets.example.json`](./tools/wol_secrets.example.json) to `tools/wol_secrets.json` (gitignored) and run:
+   ```bash
+   python tools/remote_wol.py ping   # Check online status & home WAN IP
+   python tools/remote_wol.py wake   # Trigger Wake-on-LAN + USB Wake
+   ```
+
+See [`docs/WOL_MQTT.md`](./docs/WOL_MQTT.md) for full details.
 
 ## Getting Started
 
