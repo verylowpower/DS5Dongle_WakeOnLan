@@ -12,6 +12,7 @@
 #include "lwip/netif.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/dns.h"
+#include "lwip/tcp.h"
 #include "lwip/udp.h"
 #include "lwip/pbuf.h"
 #include "lwip/apps/mqtt.h"
@@ -51,6 +52,17 @@ constexpr size_t MQTT_BROKER_COUNT = sizeof(MQTT_BROKERS) / sizeof(MQTT_BROKERS[
 constexpr const char *TOPIC_CMD    = WOL_MQTT_TOPIC_PREFIX "/cmd";
 constexpr const char *TOPIC_STATUS = WOL_MQTT_TOPIC_PREFIX "/status";
 constexpr const char *TOPIC_ONLINE = WOL_MQTT_TOPIC_PREFIX "/online";
+
+struct WanEndpoint {
+    const char *host;
+    const char *path;
+};
+
+constexpr WanEndpoint WAN_ENDPOINTS[] = {
+    { "api.ipify.org",         "/" },
+    { "checkip.amazonaws.com", "/" },
+};
+constexpr size_t WAN_ENDPOINT_COUNT = sizeof(WAN_ENDPOINTS) / sizeof(WAN_ENDPOINTS[0]);
 
 constexpr uint8_t TARGET_MAC_LAN[6]  = WOL_TARGET_MAC_LAN;
 constexpr uint8_t TARGET_MAC_WIFI[6] = WOL_TARGET_MAC_WIFI;
@@ -115,6 +127,24 @@ bool     led_toggle_val = false;
 uint64_t led_next_toggle_us = 0;
 
 uint64_t last_poll_us = 0;
+
+// Non-blocking HTTP WAN IP lookup state
+enum class WanState {
+    IDLE,
+    RESOLVING_DNS,
+    CONNECTING,
+    WAITING_HTTP
+};
+
+WanState        wan_state = WanState::IDLE;
+struct tcp_pcb *wan_pcb = nullptr;
+size_t          wan_ep_idx = 0;
+ip_addr_t       wan_ep_ip{};
+uint64_t        wan_state_ts_us = 0;
+char            wan_rx_buf[512]{};
+size_t          wan_rx_len = 0;
+char            wan_ip_result[20] = "unknown";
+bool            wan_reply_pending = false;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -345,21 +375,271 @@ void on_dns_found(const char *name, const ip_addr_t *ipaddr, void *callback_arg)
     }
 }
 
-void publish_status_json(const char *event_name) {
+void publish_status_json(const char *event_name, const char *wan_ip = nullptr) {
     if (!mqtt_client || !mqtt_client_is_connected(mqtt_client)) return;
     const uint32_t up_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
 
-    char msg[96]{};
-    const int n = snprintf(
-        msg, sizeof(msg),
-        "{\"event\":\"%s\",\"bt\":%d,\"uptime_s\":%lu}",
-        event_name,
-        bt_is_connected() ? 1 : 0,
-        static_cast<unsigned long>(up_s));
+    char msg[128]{};
+    int n = 0;
+    if (wan_ip != nullptr) {
+        n = snprintf(
+            msg, sizeof(msg),
+            "{\"event\":\"%s\",\"wan_ip\":\"%s\",\"bt\":%d,\"uptime_s\":%lu}",
+            event_name,
+            wan_ip,
+            bt_is_connected() ? 1 : 0,
+            static_cast<unsigned long>(up_s));
+    } else {
+        n = snprintf(
+            msg, sizeof(msg),
+            "{\"event\":\"%s\",\"bt\":%d,\"uptime_s\":%lu}",
+            event_name,
+            bt_is_connected() ? 1 : 0,
+            static_cast<unsigned long>(up_s));
+    }
     if (n > 0) {
         const u16_t len = static_cast<u16_t>(static_cast<size_t>(n) < sizeof(msg) ? n : (sizeof(msg) - 1));
         mqtt_publish(mqtt_client, TOPIC_STATUS, msg, len, 0, 0, on_mqtt_pub_done, nullptr);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking WAN IP Fetcher (plain HTTP port 80 over raw lwIP TCP)
+// ---------------------------------------------------------------------------
+void wan_start_current_endpoint(uint64_t now_us);
+
+bool wan_close_pcb(bool abort_conn) {
+    if (!wan_pcb) return false;
+    struct tcp_pcb *pcb = wan_pcb;
+    wan_pcb = nullptr;
+    tcp_arg(pcb, nullptr);
+    tcp_recv(pcb, nullptr);
+    tcp_err(pcb, nullptr);
+    if (!abort_conn && tcp_close(pcb) == ERR_OK) {
+        return false;
+    }
+    tcp_abort(pcb);
+    return true;
+}
+
+void wan_reset() {
+    wan_close_pcb(true);
+    wan_state = WanState::IDLE;
+    wan_rx_len = 0;
+    wan_reply_pending = false;
+}
+
+bool parse_content_length(const char *headers, size_t headers_len, size_t *out_clen) {
+    const char key[] = "content-length:";
+    constexpr size_t klen = sizeof(key) - 1;
+    for (size_t i = 0; i + klen <= headers_len; ++i) {
+        if (i > 0 && headers[i - 1] != '\n') continue;
+        bool match = true;
+        for (size_t j = 0; j < klen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(headers[i + j])) != key[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            size_t pos = i + klen;
+            while (pos < headers_len && (headers[pos] == ' ' || headers[pos] == '\t')) ++pos;
+            size_t val = 0;
+            bool any_digit = false;
+            while (pos < headers_len && headers[pos] >= '0' && headers[pos] <= '9') {
+                any_digit = true;
+                val = val * 10 + static_cast<size_t>(headers[pos] - '0');
+                ++pos;
+            }
+            if (any_digit) {
+                *out_clen = val;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool try_parse_http_wan_ip(const char *buf, bool final_eof, char *out_ip, size_t out_size) {
+    const char *sep = strstr(buf, "\r\n\r\n");
+    const char *body_start = sep ? (sep + 4) : nullptr;
+    if (!body_start) {
+        sep = strstr(buf, "\n\n");
+        body_start = sep ? (sep + 2) : nullptr;
+    }
+    if (!body_start) return false;
+
+    const size_t body_raw_len = strlen(body_start);
+    size_t clen = 0;
+    if (!final_eof) {
+        if (parse_content_length(buf, static_cast<size_t>(sep - buf), &clen)) {
+            if (body_raw_len < clen) return false;
+        } else if (body_raw_len == 0 ||
+                   (body_start[body_raw_len - 1] != '\n' && body_start[body_raw_len - 1] != '\r')) {
+            return false;
+        }
+    }
+
+    const char *p = body_start;
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    size_t blen = strlen(p);
+    while (blen > 0 && std::isspace(static_cast<unsigned char>(p[blen - 1]))) {
+        --blen;
+    }
+    if (blen < 7 || blen > 15) return false;
+
+    char candidate[16]{};
+    memcpy(candidate, p, blen);
+    candidate[blen] = '\0';
+
+    ip4_addr_t parsed{};
+    if (ip4addr_aton(candidate, &parsed) == 0 || ip4_addr_isany_val(parsed)) {
+        return false;
+    }
+    ip4addr_ntoa_r(&parsed, out_ip, static_cast<int>(out_size));
+    return true;
+}
+
+bool wan_finish(bool ok) {
+    const bool aborted = wan_close_pcb(!ok);
+    if (ok) {
+        wan_state = WanState::IDLE;
+        wan_reply_pending = true;
+        return aborted;
+    }
+    if (wan_ep_idx + 1 < WAN_ENDPOINT_COUNT) {
+        ++wan_ep_idx;
+        wan_start_current_endpoint(time_us_64());
+    } else {
+        snprintf(wan_ip_result, sizeof(wan_ip_result), "unknown");
+        wan_state = WanState::IDLE;
+        wan_reply_pending = true;
+    }
+    return aborted;
+}
+
+err_t on_wan_tcp_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
+    (void)arg;
+    if (tpcb != wan_pcb) {
+        if (p) {
+            tcp_recved(tpcb, p->tot_len);
+            pbuf_free(p);
+        }
+        return ERR_OK;
+    }
+    if (p == nullptr) {
+        const bool ok = try_parse_http_wan_ip(wan_rx_buf, true, wan_ip_result, sizeof(wan_ip_result));
+        return wan_finish(ok) ? ERR_ABRT : ERR_OK;
+    }
+    if (err != ERR_OK) {
+        pbuf_free(p);
+        return wan_finish(false) ? ERR_ABRT : ERR_OK;
+    }
+
+    const size_t space = sizeof(wan_rx_buf) - 1 - wan_rx_len;
+    if (space > 0) {
+        const u16_t to_copy = p->tot_len < space ? p->tot_len : static_cast<u16_t>(space);
+        pbuf_copy_partial(p, wan_rx_buf + wan_rx_len, to_copy, 0);
+        wan_rx_len += to_copy;
+        wan_rx_buf[wan_rx_len] = '\0';
+    }
+    tcp_recved(tpcb, p->tot_len);
+    pbuf_free(p);
+
+    if (try_parse_http_wan_ip(wan_rx_buf, false, wan_ip_result, sizeof(wan_ip_result))) {
+        return wan_finish(true) ? ERR_ABRT : ERR_OK;
+    }
+    return ERR_OK;
+}
+
+void on_wan_tcp_err(void *arg, err_t err) {
+    (void)arg;
+    (void)err;
+    // lwIP already freed wan_pcb before calling tcp_err
+    wan_pcb = nullptr;
+    wan_finish(false);
+}
+
+err_t on_wan_tcp_connected(void *arg, struct tcp_pcb *tpcb, err_t err) {
+    (void)arg;
+    if (tpcb != wan_pcb || err != ERR_OK) {
+        if (tpcb == wan_pcb) {
+            return wan_finish(false) ? ERR_ABRT : ERR_OK;
+        }
+        return ERR_OK;
+    }
+
+    const WanEndpoint &ep = WAN_ENDPOINTS[wan_ep_idx];
+    char req[160]{};
+    const int n = snprintf(
+        req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ds5pico\r\nConnection: close\r\n\r\n",
+        ep.path, ep.host);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(req)) {
+        return wan_finish(false) ? ERR_ABRT : ERR_OK;
+    }
+
+    if (tcp_write(tpcb, req, static_cast<u16_t>(n), TCP_WRITE_FLAG_COPY) != ERR_OK ||
+        tcp_output(tpcb) != ERR_OK) {
+        return wan_finish(false) ? ERR_ABRT : ERR_OK;
+    }
+
+    wan_state = WanState::WAITING_HTTP;
+    wan_state_ts_us = time_us_64();
+    return ERR_OK;
+}
+
+void wan_connect_resolved(uint64_t now_us) {
+    wan_pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+    if (!wan_pcb) {
+        wan_finish(false);
+        return;
+    }
+    wan_rx_len = 0;
+    wan_rx_buf[0] = '\0';
+    tcp_arg(wan_pcb, nullptr);
+    tcp_recv(wan_pcb, on_wan_tcp_recv);
+    tcp_err(wan_pcb, on_wan_tcp_err);
+
+    if (tcp_connect(wan_pcb, &wan_ep_ip, 80, on_wan_tcp_connected) != ERR_OK) {
+        wan_finish(false);
+        return;
+    }
+    wan_state = WanState::CONNECTING;
+    wan_state_ts_us = now_us;
+}
+
+void on_wan_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg) {
+    (void)name;
+    (void)arg;
+    if (wan_state != WanState::RESOLVING_DNS) return;
+    if (ipaddr) {
+        wan_ep_ip = *ipaddr;
+        wan_connect_resolved(time_us_64());
+    } else {
+        wan_finish(false);
+    }
+}
+
+void wan_start_current_endpoint(uint64_t now_us) {
+    wan_close_pcb(true);
+    const err_t err = dns_gethostbyname(
+        WAN_ENDPOINTS[wan_ep_idx].host, &wan_ep_ip, on_wan_dns_found, nullptr);
+    if (err == ERR_OK) {
+        wan_connect_resolved(now_us);
+    } else if (err == ERR_INPROGRESS) {
+        wan_state = WanState::RESOLVING_DNS;
+        wan_state_ts_us = now_us;
+    } else {
+        wan_finish(false);
+    }
+}
+
+void wan_lookup_start(uint64_t now_us) {
+    if (wan_state != WanState::IDLE) return;
+    wan_ep_idx = 0;
+    snprintf(wan_ip_result, sizeof(wan_ip_result), "unknown");
+    wan_start_current_endpoint(now_us);
 }
 
 void start_wifi_join(uint64_t now_us) {
@@ -380,6 +660,7 @@ void start_wifi_join(uint64_t now_us) {
 }
 
 void reset_mqtt_on_wifi_down(uint64_t now_us) {
+    wan_reset();
     if (mqtt_client && mqtt_state != MqttState::IDLE) {
         mqtt_disconnect(mqtt_client);
     }
@@ -411,6 +692,12 @@ void process_pending_command(uint64_t now_us) {
     } else if (starts_with_ci(p, "ping") && (p[4] == ':' || std::isspace(static_cast<unsigned char>(p[4])))) {
         is_ping = true;
         after_verb = p + 5;
+    } else if (starts_with_ci(p, "wanip") && (p[5] == ':' || std::isspace(static_cast<unsigned char>(p[5])))) {
+        is_ping = true;
+        after_verb = p + 6;
+    } else if (starts_with_ci(p, "ip") && (p[2] == ':' || std::isspace(static_cast<unsigned char>(p[2])))) {
+        is_ping = true;
+        after_verb = p + 3;
     } else {
         return;
     }
@@ -440,7 +727,7 @@ void process_pending_command(uint64_t now_us) {
 
         publish_status_json("wol_sent");
     } else if (is_ping) {
-        publish_status_json("pong");
+        wan_lookup_start(now_us);
     }
 }
 
@@ -628,6 +915,10 @@ void wol_mqtt_task(void) {
         }
     }
 
+    if (wan_state != WanState::IDLE && (now_us - wan_state_ts_us) / 1000ULL >= 5000) {
+        wan_finish(false);
+    }
+
     if (!mqtt_client) return;
 
     switch (mqtt_state) {
@@ -705,6 +996,10 @@ void wol_mqtt_task(void) {
                 announce_pending = false;
                 mqtt_publish(mqtt_client, TOPIC_ONLINE, "online", 6, 1, 1, on_mqtt_pub_done, nullptr);
                 publish_status_json("online");
+            }
+            if (wan_reply_pending) {
+                wan_reply_pending = false;
+                publish_status_json("pong", wan_ip_result);
             }
             break;
         }

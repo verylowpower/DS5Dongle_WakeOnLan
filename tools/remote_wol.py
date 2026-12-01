@@ -9,7 +9,8 @@ Configuration:
 Usage:
   python tools/remote_wol.py wake                      # Trigger Wake-on-LAN + USB Wake
   python tools/remote_wol.py wake AA:BB:CC:DD:EE:FF    # Also wake a specific MAC
-  python tools/remote_wol.py ping                      # Query Pico 2 W online status
+  python tools/remote_wol.py ping                      # Query Pico 2 W online status & WAN IP
+  python tools/remote_wol.py wanip                     # Alias for ping (returns WAN IP)
 """
 import json
 import os
@@ -87,7 +88,7 @@ def recv_packet(sock: socket.socket):
 def format_payload(cmd: str, extra_args: list[str], cmd_pass: str) -> tuple[str, str]:
     verb = cmd.strip()
     extra = " ".join(extra_args).strip()
-    if ":" not in verb and verb.lower() in ("wake", "ping") and cmd_pass:
+    if ":" not in verb and verb.lower() in ("wake", "ping", "wanip", "ip") and cmd_pass:
         payload = f"{verb}:{cmd_pass}"
         if extra:
             payload = f"{payload} {extra}"
@@ -126,8 +127,8 @@ def run_cmd(cmd: str, extra_args: list[str]):
             sock.sendall(bytes([0x30]) + encode_varlen(len(pub_body)) + pub_body)
             print(f"[+] Sending {cmd_label} -> {topic_cmd}. Waiting for Pico 2 W reply...")
 
-            sock.settimeout(6.0)
-            deadline = time.time() + 6.0
+            sock.settimeout(10.0)
+            deadline = time.time() + 10.0
             got_reply = False
             while time.time() < deadline:
                 hdr, pbody = recv_packet(sock)
