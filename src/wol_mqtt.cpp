@@ -28,6 +28,10 @@
 #define WOL_HAS_LOCAL_SECRETS 0
 #endif
 
+#ifndef WOL_MQTT_CMD_PASS
+#define WOL_MQTT_CMD_PASS ""
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -47,7 +51,6 @@ constexpr size_t MQTT_BROKER_COUNT = sizeof(MQTT_BROKERS) / sizeof(MQTT_BROKERS[
 constexpr const char *TOPIC_CMD    = WOL_MQTT_TOPIC_PREFIX "/cmd";
 constexpr const char *TOPIC_STATUS = WOL_MQTT_TOPIC_PREFIX "/status";
 constexpr const char *TOPIC_ONLINE = WOL_MQTT_TOPIC_PREFIX "/online";
-constexpr const char *TOPIC_INFO   = WOL_MQTT_TOPIC_PREFIX "/info";
 
 constexpr uint8_t TARGET_MAC_LAN[6]  = WOL_TARGET_MAC_LAN;
 constexpr uint8_t TARGET_MAC_WIFI[6] = WOL_TARGET_MAC_WIFI;
@@ -128,19 +131,16 @@ bool starts_with_ci(const char *str, const char *prefix) {
     return true;
 }
 
-bool contains_ci(const char *haystack, const char *needle) {
-    const size_t nlen = strlen(needle);
-    if (nlen == 0) return true;
-    for (size_t i = 0; haystack[i] != '\0'; ++i) {
-        size_t j = 0;
-        while (j < nlen && haystack[i + j] != '\0' &&
-               std::tolower(static_cast<unsigned char>(haystack[i + j])) ==
-               std::tolower(static_cast<unsigned char>(needle[j]))) {
-            ++j;
-        }
-        if (j == nlen) return true;
+bool auth_pass_matches(const char *candidate, size_t len) {
+    const char *expected = WOL_MQTT_CMD_PASS;
+    const size_t expected_len = strlen(expected);
+    if (expected_len == 0) return true;
+    if (len != expected_len) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < expected_len; ++i) {
+        diff |= static_cast<uint8_t>(candidate[i]) ^ static_cast<uint8_t>(expected[i]);
     }
-    return false;
+    return diff == 0;
 }
 
 bool netif_has_valid_ip() {
@@ -155,11 +155,6 @@ void format_current_ip(char *out, size_t out_len) {
     } else {
         snprintf(out, out_len, "0.0.0.0");
     }
-}
-
-void format_mac(const uint8_t mac[6], char *out, size_t out_len) {
-    snprintf(out, out_len, "%02X:%02X:%02X:%02X:%02X:%02X",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 bool mac_is_valid(const uint8_t mac[6]) {
@@ -350,35 +345,20 @@ void on_dns_found(const char *name, const ip_addr_t *ipaddr, void *callback_arg)
     }
 }
 
-void publish_status_json(const char *event_name, bool retain_info = false) {
+void publish_status_json(const char *event_name) {
     if (!mqtt_client || !mqtt_client_is_connected(mqtt_client)) return;
-    char ip_str[20]{};
-    char lan_str[18]{};
-    char wifi_str[18]{};
-    format_current_ip(ip_str, sizeof(ip_str));
-    format_mac(TARGET_MAC_LAN, lan_str, sizeof(lan_str));
-    format_mac(TARGET_MAC_WIFI, wifi_str, sizeof(wifi_str));
     const uint32_t up_s = static_cast<uint32_t>(time_us_64() / 1000000ULL);
 
-    char msg[250]{};
+    char msg[96]{};
     const int n = snprintf(
         msg, sizeof(msg),
-        "{\"event\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"broker\":\"%s\","
-        "\"lan_mac\":\"%s\",\"wifi_mac\":\"%s\",\"bt\":%d,\"uptime_s\":%lu}",
+        "{\"event\":\"%s\",\"bt\":%d,\"uptime_s\":%lu}",
         event_name,
-        candidate_ssids[wifi_cred_idx],
-        ip_str,
-        MQTT_BROKERS[broker_idx].host,
-        lan_str,
-        wifi_str,
         bt_is_connected() ? 1 : 0,
         static_cast<unsigned long>(up_s));
     if (n > 0) {
         const u16_t len = static_cast<u16_t>(static_cast<size_t>(n) < sizeof(msg) ? n : (sizeof(msg) - 1));
         mqtt_publish(mqtt_client, TOPIC_STATUS, msg, len, 0, 0, on_mqtt_pub_done, nullptr);
-        if (retain_info) {
-            mqtt_publish(mqtt_client, TOPIC_INFO, msg, len, 0, 1, on_mqtt_pub_done, nullptr);
-        }
     }
 }
 
@@ -416,18 +396,37 @@ void process_pending_command(uint64_t now_us) {
 
     char *p = cmd;
     while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    size_t len = strlen(p);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(p[len - 1]))) {
+        p[--len] = '\0';
+    }
 
-    const bool is_wake =
-        contains_ci(p, "wake") ||
-        contains_ci(p, "wol")  ||
-        contains_ci(p, "boot") ||
-        strcmp(p, "1") == 0    ||
-        contains_ci(p, "\"on\"") ||
-        strcmp(p, "on") == 0   ||
-        strcmp(p, "ON") == 0;
+    bool is_wake = false;
+    bool is_ping = false;
+    const char *after_verb = nullptr;
+
+    if (starts_with_ci(p, "wake") && (p[4] == ':' || std::isspace(static_cast<unsigned char>(p[4])))) {
+        is_wake = true;
+        after_verb = p + 5;
+    } else if (starts_with_ci(p, "ping") && (p[4] == ':' || std::isspace(static_cast<unsigned char>(p[4])))) {
+        is_ping = true;
+        after_verb = p + 5;
+    } else {
+        return;
+    }
+
+    while (*after_verb && std::isspace(static_cast<unsigned char>(*after_verb))) ++after_verb;
+    const char *pass_start = after_verb;
+    while (*after_verb && !std::isspace(static_cast<unsigned char>(*after_verb))) ++after_verb;
+    const size_t pass_len = static_cast<size_t>(after_verb - pass_start);
+
+    if (!auth_pass_matches(pass_start, pass_len)) {
+        // Silently ignore unauthorized or malformed commands
+        return;
+    }
 
     if (is_wake) {
-        has_custom_mac = try_extract_mac(p, custom_mac);
+        has_custom_mac = try_extract_mac(after_verb, custom_mac);
         wol_bursts_left = 3;
         wol_next_burst_us = now_us;
 
@@ -439,11 +438,9 @@ void process_pending_command(uint64_t now_us) {
             led_next_toggle_us = now_us;
         }
 
-        publish_status_json("wol_sent", false);
-    } else if (contains_ci(p, "ping") || contains_ci(p, "status") || contains_ci(p, "info")) {
-        publish_status_json("pong", true);
-    } else {
-        publish_status_json("unknown_cmd", false);
+        publish_status_json("wol_sent");
+    } else if (is_ping) {
+        publish_status_json("pong");
     }
 }
 
@@ -481,7 +478,7 @@ void wol_mqtt_init(void) {
     snprintf(client_id_buf, sizeof(client_id_buf), "ds5pico-%.12s", uid_hex);
 
     cyw43_arch_enable_sta_mode();
-    cyw43_wifi_pm(&cyw43_state, CYW43_DEFAULT_PM);
+    cyw43_wifi_pm(&cyw43_state, CYW43_PERFORMANCE_PM);
 #if LWIP_NETIF_HOSTNAME
     if (netif_default) {
         netif_set_hostname(netif_default, "ds5-pico2w");
@@ -531,6 +528,13 @@ void wol_mqtt_task(void) {
         return;
     }
     last_poll_us = now_us;
+
+    static bool prev_bt_conn = false;
+    const bool cur_bt_conn = bt_is_connected();
+    if (cur_bt_conn != prev_bt_conn) {
+        prev_bt_conn = cur_bt_conn;
+        cyw43_wifi_pm(&cyw43_state, cur_bt_conn ? CYW43_DEFAULT_PM : CYW43_PERFORMANCE_PM);
+    }
 
     const int link = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
     const bool ip_ready = (link == CYW43_LINK_UP) && netif_has_valid_ip();
@@ -700,7 +704,7 @@ void wol_mqtt_task(void) {
             if (announce_pending) {
                 announce_pending = false;
                 mqtt_publish(mqtt_client, TOPIC_ONLINE, "online", 6, 1, 1, on_mqtt_pub_done, nullptr);
-                publish_status_json("online", true);
+                publish_status_json("online");
             }
             break;
         }

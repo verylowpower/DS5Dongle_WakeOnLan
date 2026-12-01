@@ -3,12 +3,13 @@
 Zero-dependency remote Wake-on-LAN & status CLI for DS5Dongle Pico 2 W over MQTT.
 
 Configuration:
-  Create `tools/wol_secrets.json` (gitignored) or set environment variable
-  `WOL_MQTT_TOPIC_PREFIX` (e.g. "ds5wol/your-secret-id").
+  Create `tools/wol_secrets.json` (gitignored) or set environment variables
+  `WOL_MQTT_TOPIC_PREFIX` and `WOL_MQTT_CMD_PASS`.
 
 Usage:
-  python tools/remote_wol.py wake      # Trigger Wake-on-LAN + USB Wake
-  python tools/remote_wol.py ping      # Query Pico 2 W online status & LAN IP
+  python tools/remote_wol.py wake                      # Trigger Wake-on-LAN + USB Wake
+  python tools/remote_wol.py wake AA:BB:CC:DD:EE:FF    # Also wake a specific MAC
+  python tools/remote_wol.py ping                      # Query Pico 2 W online status
 """
 import json
 import os
@@ -26,6 +27,7 @@ def load_config():
         "broker_backup": "broker.hivemq.com",
         "port": 1883,
         "topic_prefix": os.environ.get("WOL_MQTT_TOPIC_PREFIX", ""),
+        "cmd_pass": os.environ.get("WOL_MQTT_CMD_PASS", ""),
     }
     secrets_path = pathlib.Path(__file__).with_name("wol_secrets.json")
     if secrets_path.exists():
@@ -82,13 +84,27 @@ def recv_packet(sock: socket.socket):
     return first, body
 
 
-def run_cmd(cmd: str):
+def format_payload(cmd: str, extra_args: list[str], cmd_pass: str) -> tuple[str, str]:
+    verb = cmd.strip()
+    extra = " ".join(extra_args).strip()
+    if ":" not in verb and verb.lower() in ("wake", "ping") and cmd_pass:
+        payload = f"{verb}:{cmd_pass}"
+        if extra:
+            payload = f"{payload} {extra}"
+        label = f"authenticated '{verb}'" + (f" ({extra})" if extra else "")
+        return payload, label
+    payload = f"{verb} {extra}".strip() if extra else verb
+    return payload, f"'{verb}'"
+
+
+def run_cmd(cmd: str, extra_args: list[str]):
     cfg = load_config()
     topic_base = cfg["topic_prefix"].rstrip("/")
     topic_cmd = f"{topic_base}/cmd"
     topic_sub = f"{topic_base}/#"
     port = int(cfg["port"])
     brokers = [(cfg["broker_primary"], port), (cfg["broker_backup"], port)]
+    payload, cmd_label = format_payload(cmd, extra_args, cfg.get("cmd_pass", ""))
 
     for host, bport in brokers:
         try:
@@ -106,9 +122,9 @@ def run_cmd(cmd: str):
             sub_body = struct.pack("!H", 1) + encode_str(topic_sub) + bytes([0])
             sock.sendall(bytes([0x82]) + encode_varlen(len(sub_body)) + sub_body)
 
-            pub_body = encode_str(topic_cmd) + cmd.encode("utf-8")
+            pub_body = encode_str(topic_cmd) + payload.encode("utf-8")
             sock.sendall(bytes([0x30]) + encode_varlen(len(pub_body)) + pub_body)
-            print(f"[+] Sent '{cmd}' -> {topic_cmd}. Waiting for Pico 2 W reply...")
+            print(f"[+] Sending {cmd_label} -> {topic_cmd}. Waiting for Pico 2 W reply...")
 
             sock.settimeout(6.0)
             deadline = time.time() + 6.0
@@ -137,4 +153,5 @@ def run_cmd(cmd: str):
 
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else "wake"
-    sys.exit(run_cmd(action))
+    extra = sys.argv[2:] if len(sys.argv) > 2 else []
+    sys.exit(run_cmd(action, extra))

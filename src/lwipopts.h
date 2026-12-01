@@ -49,9 +49,9 @@
 #define LWIP_NETIF_HOSTNAME         1
 
 // lwIP MQTT client sizing
-#define MQTT_OUTPUT_RINGBUF_SIZE    512
+#define MQTT_OUTPUT_RINGBUF_SIZE    1024
 #define MQTT_VAR_HEADER_BUFFER_LEN  256
-#define MQTT_REQ_MAX_IN_FLIGHT      4
+#define MQTT_REQ_MAX_IN_FLIGHT      8
 
 #define LWIP_STATS                  0
 #define MEM_STATS                   0
