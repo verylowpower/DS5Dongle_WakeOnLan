@@ -15,6 +15,7 @@
 #include "debug.h"
 #endif
 #include "wake.h"
+#include "wol_mqtt.h"
 #include "usb.h"
 #include "button_shortcut.h"
 #include "touchpad_mouse.h"
@@ -374,7 +375,7 @@ int main() {
     sleep_ms(150);
 #endif
 
-    if (cyw43_arch_init()) {
+    if (cyw43_arch_init_with_country(CYW43_COUNTRY_SINGAPORE)) {
         // Returning here hangs the board (the watchdog isn't armed yet) until
         // it is unplugged; reboot instead so the next boot retries.
         printf("Failed to initialize CYW43, rebooting\n");
@@ -412,6 +413,7 @@ int main() {
 #endif
 
     wake_init();
+    wol_mqtt_init();
 
     gpio_on_disconnect();
 
@@ -431,6 +433,7 @@ int main() {
         cyw43_arch_poll();
         tud_task();
         wake_task();
+        wol_mqtt_task();
         button_shortcut_task();
         touchpad_mouse_task();
         audio_loop();

@@ -6,3 +6,6 @@ example
 .DS_Store
 .cache
 /tools/__pycache__
+src/wol_secrets.h
+tools/wol_secrets.json
+*.uf2

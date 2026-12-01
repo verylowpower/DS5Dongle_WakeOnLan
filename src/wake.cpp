@@ -147,6 +147,16 @@ bool wake_defer_usb_reconnect(void) {
     return pending_usb_reconnect;
 }
 
+void wake_trigger_external(void) {
+    if (get_config().enable_wake) {
+        request_host_wake("MQTT remote wake");
+    } else if (host_suspended || tud_suspended()) {
+        if (!tud_remote_wakeup()) {
+            dcd_remote_wakeup(0);
+        }
+    }
+}
+
 extern "C" void tud_suspend_cb(bool remote_wakeup_en) {
     button_shortcut_reset(); // Never carry a latched modifier across USB suspend.
     touchpad_mouse_on_usb_suspend();

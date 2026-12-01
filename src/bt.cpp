@@ -414,12 +414,30 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             const uint8_t state = btstack_event_state_get_state(packet);
             printf("[BT] State: %u\n", state);
             if (state == HCI_STATE_WORKING) {
-                gap_set_page_scan_activity(0x0012, 0x0012); // 11.25ms
+                // 80ms interval / 11.25ms interlaced window: sub-100ms PS-button reconnect
+                // while leaving ~85% 2.4GHz radio time free for CYW43 WiFi STA + MQTT.
+                gap_set_page_scan_activity(0x0080, 0x0012);
                 gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
-                printf("[BT] Stack ready, start inquiry\n");
                 bt_blacklist_load();
-                gap_inquiry_start(30);
-                bt_inquiring = true;
+
+                bool has_paired_device = false;
+                btstack_link_key_iterator_t it;
+                if (gap_link_key_iterator_init(&it)) {
+                    bd_addr_t addr;
+                    link_key_t key;
+                    link_key_type_t type;
+                    has_paired_device = gap_link_key_iterator_get_next(&it, addr, key, &type);
+                    gap_link_key_iterator_done(&it);
+                }
+
+                if (has_paired_device) {
+                    printf("[BT] Stack ready, paired controller present -> page scan active (click BOOTSEL to pair new)\n");
+                    bt_inquiring = false;
+                } else {
+                    printf("[BT] Stack ready, no paired controller -> start inquiry\n");
+                    gap_inquiry_start(30);
+                    bt_inquiring = true;
+                }
                 btstack_run_loop_remove_timer(&afh_timer);
                 afh_assessment_off(&afh_timer);
             }

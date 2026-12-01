@@ -304,7 +304,6 @@ endif()
 target_compile_definitions(bs2_default PRIVATE PICO_FLASH_SPI_CLKDIV=${PICO_FLASH_SPI_CLKDIV})
 target_compile_definitions(ds5-bridge PRIVATE PICO_EMBED_XIP_SETUP=1)
 target_compile_definitions(ds5-bridge PRIVATE
-        CYW43_LWIP=0
         ENABLE_SERIAL=${ENABLE_SERIAL_VALUE}
         # 0 (not 1): flash_safe_execute() must really park core1 while flash is
         # accessed - both config_save() and the BOOTSEL CSn float poll. core1_entry
@@ -331,6 +330,7 @@ target_compile_definitions(ds5-bridge PRIVATE
 target_compile_definitions(ds5-bridge PRIVATE ENABLE_WAKE_HID)
 target_sources(ds5-bridge PRIVATE
         src/wake.cpp
+        src/wol_mqtt.cpp
         src/button_shortcut.cpp
         src/touchpad_mouse.cpp
 )
@@ -367,7 +367,9 @@ target_link_libraries(ds5-bridge
         hardware_flash
         pico_btstack_classic
 #        pico_cyw43_arch_threadsafe_background
-        pico_cyw43_arch_poll
+        pico_cyw43_arch_lwip_poll
+        pico_lwip_mqtt
+        pico_unique_id
         pico_btstack_cyw43
         tinyusb_device
         tinyusb_board
