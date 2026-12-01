@@ -352,22 +352,13 @@ int main() {
 
     board_init();
     config_load();
-#if !ENABLE_SERIAL
-    usb_keyboard_only = get_config().enable_wake;
-#endif
+#if ENABLE_SERIAL
     tusb_rhport_init_t dev_init = {
         .role = TUSB_ROLE_DEVICE,
         .speed = TUSB_SPEED_FULL
     };
     tusb_init(BOARD_TUD_RHPORT, &dev_init);
-#if !ENABLE_SERIAL
-    if (!usb_keyboard_only) {
-        sleep_ms(150);
-        tud_disconnect();
-    }
-#endif
     board_init_after_tusb();
-#if ENABLE_SERIAL
     stdio_usb_init();
     while (!stdio_usb_connected()) {
         tud_task();
@@ -423,6 +414,16 @@ int main() {
     audio_init();
 
 #if !ENABLE_SERIAL
+    usb_keyboard_only = get_config().enable_wake;
+    tusb_rhport_init_t dev_init = {
+        .role = TUSB_ROLE_DEVICE,
+        .speed = TUSB_SPEED_FULL
+    };
+    tusb_init(BOARD_TUD_RHPORT, &dev_init);
+    if (!usb_keyboard_only) {
+        tud_disconnect();
+    }
+    board_init_after_tusb();
     watchdog_enable(1000, true);
 #endif
 
